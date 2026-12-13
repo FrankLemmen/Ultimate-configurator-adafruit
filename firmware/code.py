@@ -1,4 +1,4 @@
-# MACROPAD-HID-FW v1
+# MACROPAD-HID-FW v3
 """Macropad HID firmware for the Adafruit MacroPad RP2040 (product 5128).
 
 Requires CircuitPython for this board and boot.py from this project.
@@ -6,7 +6,7 @@ Uses only built-in modules; no files are needed in lib/.
 
 Configs are JSON files in /configs, written by the web configurator
 (index.html). Each config is either "keyboard" (key combos) or "hid"
-(gamepad buttons 1-12).
+(each key sends the gamepad button 1-32 chosen for it).
 
 Knob turn : previous / next config (loads at once, shown on the display).
 Knob push : sleep (LEDs and display off, keys ignored) / wake up.
@@ -30,12 +30,15 @@ import terminalio
 import usb_hid
 
 REVERSE_ENCODER = False
-BRIGHTNESS = 0.3          # 0.0 - 1.0, applied to all key LEDs.
+DEFAULT_BRIGHTNESS = 30   # Percent, for configs without a brightness.
+MIN_BRIGHTNESS = 5        # Percent, lowest slider position.
 BEEP_ON_SAVE = True       # Short beep when a newly saved config is loaded.
 
 CONFIG_DIR = "/configs"
 SAVED_FILE = CONFIG_DIR + "/_saved.json"
 NUM_KEYS = 12
+GAMEPAD_BUTTONS = 32      # Must match the gamepad descriptor in boot.py.
+GAMEPAD_REPORT_LEN = GAMEPAD_BUTTONS // 8
 ENCODER_KEY = 12          # keypad index of the encoder push switch.
 NVM_DELAY_MS = 1500       # Wait this long after the last turn before saving.
 
@@ -145,18 +148,26 @@ class Config:
         dim = data.get("dim_minutes", 0) or 0
         self.dim_ms = int(float(dim) * 60000) if float(dim) > 0 else 0
 
+        brightness = percent(data.get("brightness"), DEFAULT_BRIGHTNESS)
         keys = data.get("keys") or []
         self.pixels = bytearray(3 * NUM_KEYS)
         self.mods = [0] * NUM_KEYS
         self.codes = [()] * NUM_KEYS
+        self.buttons = [0] * NUM_KEYS
         labels = [""] * NUM_KEYS
         for i in range(NUM_KEYS):
             k = keys[i] if i < len(keys) and isinstance(keys[i], dict) else {}
             r, g, b = parse_color(k.get("color"))
+            # Setup brightness times key brightness, 0 - 10000.
+            level = brightness * percent(k.get("brightness"), 100)
             # The MacroPad NeoPixels expect GRB byte order.
-            self.pixels[3 * i] = int(g * BRIGHTNESS)
-            self.pixels[3 * i + 1] = int(r * BRIGHTNESS)
-            self.pixels[3 * i + 2] = int(b * BRIGHTNESS)
+            self.pixels[3 * i] = g * level // 10000
+            self.pixels[3 * i + 1] = r * level // 10000
+            self.pixels[3 * i + 2] = b * level // 10000
+            button = k.get("button")
+            if not isinstance(button, int) or not 1 <= button <= GAMEPAD_BUTTONS:
+                button = i + 1  # Configs without a number: key n is button n.
+            self.buttons[i] = button
             if self.keyboard:
                 mods = 0
                 codes = []
@@ -183,6 +194,12 @@ class Config:
             self.lines = tuple(rows)
         else:
             self.lines = ("", centered(self.name), "", centered("HID controller"), "")
+
+
+def percent(value, default):
+    if not isinstance(value, (int, float)):
+        return default
+    return int(max(MIN_BRIGHTNESS, min(100, value)))
 
 
 def parse_color(value):
@@ -273,11 +290,22 @@ for device in usb_hid.devices:
 
 configs = load_configs()
 
-if not configs or keyboard is None or gamepad is None:
+# An older boot.py declares a shorter gamepad report, which send_report rejects.
+boot_outdated = False
+if gamepad is not None:
+    try:
+        gamepad.send_report(bytes(GAMEPAD_REPORT_LEN))
+    except ValueError:
+        boot_outdated = True
+    except OSError:
+        pass  # USB not ready yet; the length was accepted.
+usb_missing = keyboard is None or gamepad is None or boot_outdated
+
+if not configs or usb_missing:
     show_pixels(LEDS_OFF)
-    if keyboard is None or gamepad is None:
+    if usb_missing:
         show_text(("Macropad HID", "", "Install boot.py,", "then unplug and", "replug USB."))
-        print("Keyboard/gamepad not found. Install boot.py, then unplug/replug USB.")
+        print("Keyboard/gamepad missing or old. Install boot.py, then unplug/replug USB.")
     else:
         show_text(("Macropad HID", "", "No configs found.", "Open index.html", "in Chrome or Edge."))
     while True:  # Saving a config auto-reloads this file.
@@ -301,9 +329,9 @@ if just_saved and BEEP_ON_SAVE:
 
 # --- Main loop -------------------------------------------------------------
 kb_report = bytearray(8)
-gp_report = bytearray(2)
-ZERO8 = bytes(8)
-ZERO2 = bytes(2)
+gp_report = bytearray(GAMEPAD_REPORT_LEN)
+ZERO_KB = bytes(8)
+ZERO_GP = bytes(GAMEPAD_REPORT_LEN)
 
 event = keypad.Event()
 held = 0                  # Bitmask of keys 0-11 currently pressed.
@@ -330,11 +358,20 @@ def build_kb_report():
                     n += 1
 
 
+def build_gp_report():
+    for i in range(GAMEPAD_REPORT_LEN):
+        gp_report[i] = 0
+    for i in range(NUM_KEYS):
+        if held & (1 << i):
+            bit = cfg.buttons[i] - 1
+            gp_report[bit >> 3] |= 1 << (bit & 7)
+
+
 def release_all():
     """Send empty reports on both devices (used on config switch / sleep)."""
     global held, dirty
     held = 0
-    for dev, rep in ((keyboard, ZERO8), (gamepad, ZERO2)):
+    for dev, rep in ((keyboard, ZERO_KB), (gamepad, ZERO_GP)):
         try:
             dev.send_report(rep)
         except OSError:
@@ -411,8 +448,7 @@ while True:
                 except OSError:
                     pass  # USB busy or enumerating; retry next loop.
         elif dirty or ticks_diff(now, last_gp_sent) >= 1000:
-            gp_report[0] = held & 0xFF
-            gp_report[1] = (held >> 8) & 0x0F
+            build_gp_report()
             try:
                 gamepad.send_report(gp_report)
                 dirty = False

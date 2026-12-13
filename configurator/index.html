@@ -224,6 +224,9 @@
   .kp-head > div { flex: 1; text-align: center; }
   .kp-head h3 { font-size: 20px; }
   .two { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .slider { flex-wrap: nowrap; gap: 12px; }
+  .slider input { flex: 1; min-width: 0; accent-color: var(--accent); cursor: pointer; }
+  .slider output { width: 44px; text-align: right; font-weight: 600; font-size: 13px; }
   .swatches { display: grid; grid-template-columns: repeat(10, 1fr); gap: 6px; }
   .sw {
     aspect-ratio: 1; border-radius: 9px; border: 1px solid var(--line); background: var(--c); cursor: pointer; position: relative; padding: 0;
@@ -429,6 +432,10 @@ const COLS = 21, ROWS = 5;          // OLED text grid used by code.py.
 const NAME_MAX = 16;                // Fits the keyboard-mode header row.
 const LABEL_MAX = 4;
 const MAX_KEYS_PER_COMBO = 6;       // USB boot keyboard report limit.
+const MAX_BUTTON = 32;              // Gamepad buttons declared in boot.py.
+const FW_VERSION = 3;               // code.py version this page writes configs for.
+const DEFAULT_BRIGHTNESS = 30;      // Setup brightness in percent; matches code.py.
+const MIN_BRIGHTNESS = 5;
 const DIM_OPTIONS = [0, 1, 2, 5, 10, 15, 30, 60];
 const DEFAULT_COLOR = "#FFFFFF";
 const PRESETS = [
@@ -485,11 +492,23 @@ const ascii = s => String(s ?? "").replace(/[^\x20-\x7E]/g, "");
 const validHex = v => /^#?[0-9a-f]{6}$/i.test(String(v || "")) ? ("#" + String(v).replace("#", "")).toUpperCase() : null;
 const padR = (s, n) => (s + " ".repeat(n)).slice(0, n);
 const centered = s => { s = s.slice(0, COLS); return " ".repeat(Math.floor((COLS - s.length) / 2)) + s; };
+const percent = (v, fallback) => Number.isFinite(v) ? Math.trunc(Math.min(100, Math.max(MIN_BRIGHTNESS, v))) : fallback;
 const cmp = (a, b) => a < b ? -1 : a > b ? 1 : 0;   // Same ordering as Python's sort.
 function luminance(hex) {
   const v = parseInt(hex.slice(1), 16);
   return (0.299 * (v >> 16 & 255) + 0.587 * (v >> 8 & 255) + 0.114 * (v & 255)) / 255;
 }
+function mix(from, to, t) {
+  const a = parseInt(from.slice(1), 16), b = parseInt(to.slice(1), 16);
+  const ch = s => Math.round((a >> s & 255) + ((b >> s & 255) - (a >> s & 255)) * t);
+  return "#" + [16, 8, 0].map(s => ch(s).toString(16).padStart(2, "0")).join("");
+}
+// How a key looks on screen. LEDs look brighter than their percentage, hence the square root.
+const shade = (color, level) => mix("#3A3F4B", color, 0.3 + 0.7 * Math.sqrt(level));
+const slider = (id, value, label) => `<div class="row slider">
+    <input type="range" id="${id}" min="${MIN_BRIGHTNESS}" max="100" step="5" value="${value}" aria-label="${label}">
+    <output for="${id}">${value}%</output>
+  </div>`;
 function sortCodes(codes) {
   const mods = codes.filter(isMod).sort((a, b) => a - b);
   return [...mods, ...codes.filter(c => !isMod(c))];
@@ -497,7 +516,7 @@ function sortCodes(codes) {
 const comboText = codes => sortCodes(codes).map(c => KEYNAME[c] || ("#" + c)).join("+");
 
 const S = {
-  dir: null, canWrite: false, fwOk: true, cpVersion: "", configs: [], badFiles: [],
+  dir: null, canWrite: false, fwOk: true, fwOld: false, cpVersion: "", configs: [], badFiles: [],
   ed: null,          // { file: string|null, data: config, original: string }
   sel: 0, dirty: false, wiz: null, rec: null, manualOpen: false,
 };
@@ -620,13 +639,15 @@ function boardSVG(cfg, { selected = -1, interactive = false } = {}) {
     const k = cfg.keys[i];
     const x = 20 + (i % 3) * 90, y = 140 + Math.floor(i / 3) * 78, w = 80, h = 68;
     const off = k.color === "#000000";
-    const fill = off ? "var(--key-off)" : k.color;
-    const ink = off ? "rgba(255,255,255,.8)" : luminance(k.color) > 0.55 ? "rgba(0,0,0,.8)" : "rgba(255,255,255,.96)";
-    const sub = off ? "rgba(255,255,255,.5)" : luminance(k.color) > 0.55 ? "rgba(0,0,0,.55)" : "rgba(255,255,255,.7)";
-    const main = kb ? (k.label || "") : String(i + 1);
+    const lit = off ? k.color : shade(k.color, cfg.brightness * k.brightness / 10000);
+    const fill = off ? "var(--key-off)" : lit;
+    const ink = off ? "rgba(255,255,255,.8)" : luminance(lit) > 0.55 ? "rgba(0,0,0,.8)" : "rgba(255,255,255,.96)";
+    const sub = off ? "rgba(255,255,255,.5)" : luminance(lit) > 0.55 ? "rgba(0,0,0,.55)" : "rgba(255,255,255,.7)";
+    const main = kb ? (k.label || "") : String(k.button);
     let small = kb ? comboText(k.codes || []) : "Button";
     if (small.length > 14) small = small.slice(0, 13) + "…";
-    keys += `<g class="key" data-key="${i}" ${interactive ? `tabindex="0" role="button" aria-label="Key ${i + 1}${main ? ", " + esc(main) : ""}"` : ""}>
+    const said = !main ? "" : kb ? ", " + esc(main) : ", gamepad button " + main;
+    keys += `<g class="key" data-key="${i}" ${interactive ? `tabindex="0" role="button" aria-label="Key ${i + 1}${said}"` : ""}>
       <rect class="kbody" x="${x}" y="${y}" width="${w}" height="${h}" rx="10" fill="${fill}" ${off ? "" : `filter="url(#g${id})"`}/>
       ${selected === i ? `<rect x="${x - 5}" y="${y - 5}" width="${w + 10}" height="${h + 10}" rx="14" fill="none" stroke="var(--accent)" stroke-width="3.5"/>` : ""}
       <text x="${x + 8}" y="${y + 16}" font-size="11" font-weight="700" fill="${sub}" font-family="system-ui, sans-serif">${i + 1}</text>
@@ -652,8 +673,8 @@ function boardSVG(cfg, { selected = -1, interactive = false } = {}) {
 function newConfig(mode, name, dim) {
   const order = S.configs.reduce((m, c) => Math.max(m, c.data.order || 0), 0) + 10;
   return {
-    version: 1, name, mode, dim_minutes: dim, order,
-    keys: Array.from({ length: NUM_KEYS }, () => ({ color: DEFAULT_COLOR, label: "", codes: [] })),
+    version: 1, name, mode, dim_minutes: dim, order, brightness: DEFAULT_BRIGHTNESS,
+    keys: Array.from({ length: NUM_KEYS }, (_, i) => ({ color: DEFAULT_COLOR, brightness: 100, label: "", codes: [], button: i + 1 })),
   };
 }
 function normalize(d, file) {
@@ -662,7 +683,8 @@ function normalize(d, file) {
   const keys = Array.from({ length: NUM_KEYS }, (_, i) => {
     const k = src[i] && typeof src[i] === "object" ? src[i] : {};
     const codes = Array.isArray(k.codes) ? k.codes.filter(n => Number.isInteger(n) && n > 0 && n <= 0xE7) : [];
-    return { color: validHex(k.color) || "#000000", label: ascii(k.label).slice(0, LABEL_MAX), codes: sortCodes([...new Set(codes)]) };
+    const button = Number.isInteger(k.button) && k.button >= 1 && k.button <= MAX_BUTTON ? k.button : i + 1;
+    return { color: validHex(k.color) || "#000000", brightness: percent(k.brightness, 100), label: ascii(k.label).slice(0, LABEL_MAX), codes: sortCodes([...new Set(codes)]), button };
   });
   const dim = Number(d.dim_minutes);
   return {
@@ -671,16 +693,17 @@ function normalize(d, file) {
     mode: d.mode === "keyboard" ? "keyboard" : "hid",
     dim_minutes: Number.isFinite(dim) && dim > 0 ? dim : 0,
     order: Number.isFinite(d.order) ? d.order : 0,
+    brightness: percent(d.brightness, DEFAULT_BRIGHTNESS),
     keys,
   };
 }
 function serialize(c) {
   const kb = c.mode === "keyboard";
   return {
-    version: 1, name: c.name, mode: c.mode, dim_minutes: c.dim_minutes, order: c.order,
+    version: 1, name: c.name, mode: c.mode, dim_minutes: c.dim_minutes, order: c.order, brightness: c.brightness,
     keys: c.keys.map(k => kb
-      ? { color: k.color, label: k.label, codes: sortCodes(k.codes), combo: comboText(k.codes) }
-      : { color: k.color }),
+      ? { color: k.color, brightness: k.brightness, label: k.label, codes: sortCodes(k.codes), combo: comboText(k.codes) }
+      : { color: k.color, brightness: k.brightness, button: k.button }),
   };
 }
 function slugify(name) {
@@ -768,6 +791,8 @@ async function useDrive(dir) {
   S.cpVersion = bootOut ? (bootOut.split("\n")[0].match(/CircuitPython\s+[\d.]+\S*/) || [""])[0] : "";
   const code = await readText(dir, "code.py");
   S.fwOk = !!code && code.includes("MACROPAD-HID-FW");
+  const version = code && code.match(/MACROPAD-HID-FW v(\d+)/);
+  S.fwOld = !!version && +version[1] < FW_VERSION;
   kvSet("drive", dir);
   updateDriveChip();
   await loadConfigs();
@@ -827,6 +852,7 @@ function renderOverview() {
   S.ed = null; S.dirty = false; stopRecording();
   const banners = [];
   if (!S.fwOk) banners.push(`<div class="banner warn"><div><b>Macropad HID firmware not found on this drive.</b> Copy <code>boot.py</code> and <code>code.py</code> from the <code>firmware</code> folder to the drive, then unplug and replug the MacroPad. You can still create configs now.</div></div>`);
+  if (S.fwOld) banners.push(`<div class="banner warn"><div><b>Update the firmware.</b> The MacroPad still runs the old version, which ignores some of your settings, such as gamepad button numbers or brightness. Copy <code>boot.py</code> and <code>code.py</code> from the <code>firmware</code> folder to the drive, then unplug and replug the MacroPad.</div></div>`);
   if (!S.canWrite) banners.push(`<div class="banner warn"><div><b>Read-only.</b> You can look at the configs but not save changes.</div><button class="btn sm" data-act="ro">How to fix</button></div>`);
   if (S.badFiles.length) banners.push(`<div class="banner warn"><div><b>Some files couldn't be read</b> and are skipped by the MacroPad: ${S.badFiles.map(f => `<code>${esc(f)}</code>`).join(", ")}</div></div>`);
   $("ovBanners").innerHTML = banners.join("");
@@ -948,7 +974,7 @@ function renderWizard() {
         <button class="choice" data-mode="hid" aria-pressed="${w.mode === "hid"}">
           <span class="ic"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 11h4M8 9v4M15 12h.01M18 10h.01"/><path d="M17.3 5H6.7a4 4 0 0 0-3.96 3.4l-.95 6.6A2.6 2.6 0 0 0 4.36 18c.86 0 1.6-.53 1.98-1.3L7.5 14h9l1.16 2.7c.38.77 1.12 1.3 1.98 1.3a2.6 2.6 0 0 0 2.57-3l-.95-6.6A4 4 0 0 0 17.3 5z"/></svg></span>
           <b>HID controller</b>
-          <span>The keys are game-controller buttons 1–12. Bind them in your game like a button box. No keyboard clashes.</span>
+          <span>The keys are game-controller buttons; you choose the number for each key. Bind them in your game like a button box. No keyboard clashes.</span>
         </button>
       </div>`;
   } else if (w.step === 1) {
@@ -1094,6 +1120,11 @@ function renderConfigPanel() {
           ${custom ? `<option value="${c.dim_minutes}" selected>${c.dim_minutes} minutes</option>` : ""}
         </select>
       </div>
+    </div>
+    <div class="field">
+      <label for="cBright">Setup brightness</label>
+      ${slider("cBright", c.brightness, "Setup brightness")}
+      <p class="hint">Applies to all keys in this config.</p>
     </div>`;
   $("cName").oninput = e => {
     const v = ascii(e.target.value).slice(0, NAME_MAX);
@@ -1107,6 +1138,11 @@ function renderConfigPanel() {
     renderConfigPanel(); renderKeyPanel(); changed();
   };
   $("cDim").onchange = e => { c.dim_minutes = +e.target.value; changed(); };
+  $("cBright").oninput = e => {
+    c.brightness = +e.target.value;
+    e.target.nextElementSibling.textContent = c.brightness + "%";
+    changed();
+  };
 }
 
 function renderKeyPanel() {
@@ -1116,7 +1152,7 @@ function renderKeyPanel() {
   let html = `
     <div class="kp-head">
       <button class="btn icon" id="kPrev" aria-label="Previous key">‹</button>
-      <div><div class="eyebrow">${kb ? "Keyboard key" : "Gamepad button " + (i + 1)}</div><h3>Key ${i + 1}</h3></div>
+      <div><div class="eyebrow">${kb ? "Keyboard key" : "Gamepad button " + k.button}</div><h3>Key ${i + 1}</h3></div>
       <button class="btn icon" id="kNext" aria-label="Next key">›</button>
     </div>
     <div class="field">
@@ -1129,6 +1165,14 @@ function renderKeyPanel() {
         <input class="input hex" id="kHex" value="${k.color}" maxlength="7" spellcheck="false" aria-label="Hex color">
         <button class="btn sm ghost" id="kAll">Use on all keys</button>
       </div>
+    </div>
+    <div class="field">
+      <label for="kBright">Key brightness</label>
+      ${slider("kBright", k.brightness, "Key brightness")}
+      <div class="row">
+        <button class="btn sm ghost" id="kBrightAll">Use on all keys</button>
+      </div>
+      <p class="hint">Relative to the setup brightness: 100% is as bright as this setup gets.</p>
     </div>`;
   if (kb) {
     html += `
@@ -1159,7 +1203,25 @@ function renderKeyPanel() {
       <input class="input label-input" id="kLabel" maxlength="${LABEL_MAX}" value="${esc(k.label)}" autocomplete="off" placeholder="PIT">
     </div>`;
   } else {
-    html += `<p class="hint">In HID controller mode this key is <b>button ${i + 1}</b> of the “Macropad HID” game controller. Bind it in your game’s controls menu, just like a wheel button.</p>`;
+    const shared = c.keys.map((x, n) => n !== i && x.button === k.button ? n + 1 : 0).filter(Boolean);
+    const lastStart = MAX_BUTTON - NUM_KEYS + 1;
+    html += `
+    <div class="field">
+      <label for="kButton">Gamepad button</label>
+      <select class="input" id="kButton" style="max-width:260px">
+        ${Array.from({ length: MAX_BUTTON }, (_, n) => `<option value="${n + 1}" ${k.button === n + 1 ? "selected" : ""}>Button ${n + 1}</option>`).join("")}
+      </select>
+      ${shared.length ? `<p class="hint">Also used by key ${shared.join(", ")} in this config.</p>` : ""}
+      <p class="hint">This key is <b>button ${k.button}</b> of the “Macropad HID” game controller. Bind it in your game’s controls menu, just like a wheel button.</p>
+    </div>
+    <div class="field">
+      <label for="kStart">Number all keys from</label>
+      <div class="row">
+        <input class="input" id="kStart" type="number" min="1" max="${lastStart}" step="1" value="${Math.min(c.keys[0].button, lastStart)}" style="width:100px">
+        <button class="btn sm" id="kNumber">Apply</button>
+      </div>
+      <p class="hint">Gives keys 1–${NUM_KEYS} consecutive buttons. Start at 1 for one setup and at ${NUM_KEYS + 1} for another, so games can tell them apart.</p>
+    </div>`;
   }
   $("keyPanel").innerHTML = html;
 
@@ -1187,7 +1249,25 @@ function renderKeyPanel() {
     c.keys.forEach(x => { x.color = k.color; });
     renderKeyPanel(); changed(); toast("Color applied to all 12 keys.");
   };
-  if (!kb) return;
+  $("kBright").oninput = e => {
+    k.brightness = +e.target.value;
+    e.target.nextElementSibling.textContent = k.brightness + "%";
+    changed();
+  };
+  $("kBrightAll").onclick = () => {
+    c.keys.forEach(x => { x.brightness = k.brightness; });
+    changed(); toast("Brightness applied to all 12 keys.");
+  };
+  if (!kb) {
+    $("kButton").onchange = e => { k.button = +e.target.value; renderKeyPanel(); changed(); };
+    $("kNumber").onclick = () => {
+      const start = +$("kStart").value, lastStart = MAX_BUTTON - NUM_KEYS + 1;
+      if (!Number.isInteger(start) || start < 1 || start > lastStart) { toast(`Enter a number from 1 to ${lastStart}.`); return; }
+      c.keys.forEach((x, n) => { x.button = start + n; });
+      renderKeyPanel(); changed(); toast(`Keys 1–${NUM_KEYS} are now buttons ${start}–${start + NUM_KEYS - 1}.`);
+    };
+    return;
+  }
 
   renderCombo();
   $("kRec").onclick = () => S.rec ? stopRecording() : startRecording();
